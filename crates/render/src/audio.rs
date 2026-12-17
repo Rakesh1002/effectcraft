@@ -4,10 +4,12 @@
 //! (Effect > Audio, see [`effectcraft_effects::audio_fx`]) run on each layer's audio before
 //! its levels; Backwards plays the layer's [in, out) span reversed.
 //!
-//! Callers mix in short blocks (one video frame, or an audio device buffer). Effects and levels
-//! are evaluated once per block. To make the result independent of block boundaries, layer
-//! effects are run from a cleared state over a pre-roll of earlier audio and only the block's
-//! tail is kept — so preview playback and export produce identical samples.
+//! Callers mix in short blocks (one video frame, an audio device buffer, half a second in export).
+//! Effect parameters are evaluated once per block; animated levels are evaluated along it, since a
+//! precomp's block also covers the pre-roll of the effects on its layer (seconds, for a
+//! compressor). To make the result independent of block boundaries, layer effects are run from a
+//! cleared state over a pre-roll of earlier audio and only the block's tail is kept — so preview
+//! playback and export produce identical samples.
 //!
 //! Time-stretched layers are resampled nearest-sample; reversed (negative stretch) layers are
 //! silent for now.
@@ -237,18 +239,60 @@ fn mix_into(
         if a >= b {
             continue;
         }
-        let t_a = sample_tick(s0 + a as i64, rate);
-        let (ll, lr) = levels(&env, l, t_a);
-        let (ll, lr) = (ll * gl, lr * gr);
-        if ll == 0.0 && lr == 0.0 {
+        let gains = level_gains(&env, l, s0 + a as i64, b - a);
+        if gains.iter().all(|(ll, lr)| ll * gl == 0.0 && lr * gr == 0.0) {
             continue;
         }
         let buf = env.layer_audio(l, s0 + a as i64, b - a);
-        for (i, f) in buf.as_chunks::<2>().0.iter().enumerate() {
-            out[(a + i) * 2] += f[0] * ll;
-            out[(a + i) * 2 + 1] += f[1] * lr;
+        for (i, (f, (ll, lr))) in buf.as_chunks::<2>().0.iter().zip(gains.iter().cycle()).enumerate() {
+            out[(a + i) * 2] += f[0] * (ll * gl);
+            out[(a + i) * 2 + 1] += f[1] * (lr * gr);
         }
     }
+}
+
+/// Linear gains of the layer's Audio Levels for comp samples `i0 .. i0 + n`: one for the whole
+/// block when the levels don't animate, else one per sample.
+fn level_gains(env: &MixEnv, l: &Layer, i0: i64, n: usize) -> Vec<(f32, f32)> {
+    let prop = l.props.sub("audio").and_then(|g| g.get("levels"));
+    let Some(prop) = prop.filter(|p| p.is_animated() || p.has_expression()) else {
+        return vec![levels(env, l, sample_tick(i0, env.rate))];
+    };
+    let mut expr = env.expr.filter(|_| prop.has_expression());
+    // Evaluated every 5 ms and blended in between. The grid is fixed in comp time, so where a block
+    // starts doesn't change the result.
+    let mut step = i64::from((env.rate / 200).max(1));
+    // An expression can be slow, and a block with a long pre-roll would run it thousands of times:
+    // blocks over 2 s read it every 10 ms, over 4 s every 20 ms, and so on.
+    while expr.is_some() && n as i64 / step > 400 {
+        step *= 2;
+    }
+    let mut at = |cell: i64| {
+        let ctx = env.ctx(sample_tick(cell * step, env.rate));
+        let mut v = prop.value_at(l.layer_time(ctx.time));
+        match expr.map(|h| h.eval(&ctx, l, prop, &v)) {
+            Some(Ok(e)) => v = e,
+            // It may have failed by running into its time limit: don't repeat that for every step.
+            Some(Err(_)) => expr = None,
+            None => {}
+        }
+        // Finite, or blending two infinite gains gives NaN.
+        let [a, b] = v.as_vec2().map(|db| db_to_gain(db).clamp(0.0, f32::MAX));
+        (a, b)
+    };
+    let mut out = Vec::with_capacity(n);
+    let mut cell = i0.div_euclid(step);
+    let mut from = at(cell);
+    while out.len() < n {
+        let to = at(cell + 1);
+        let start = cell * step;
+        for i in start.max(i0)..(start + step).min(i0 + n as i64) {
+            let f = (i - start) as f32 / step as f32;
+            out.push((from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f));
+        }
+        (cell, from) = (cell + 1, to);
+    }
+    out
 }
 
 fn levels(env: &MixEnv, l: &Layer, t: Tick) -> (f32, f32) {
@@ -300,6 +344,7 @@ pub fn footage_peaks(footage: &dyn FootageSource, item: ItemId, f: &effectcraft_
 mod tests {
     use std::sync::Arc;
 
+    use effectcraft_keyframe::{Keyframe, Value};
     use effectcraft_project::{Footage, FootageKind, build};
     use effectcraft_time::FrameRate;
 
@@ -361,6 +406,87 @@ mod tests {
         // second half (≥ 1 s): a + b
         let i = 700 * 2;
         assert!((m[i] - 0.375).abs() < 1e-3 && (m[i + 1] + 0.25).abs() < 1e-3, "{} {}", m[i], m[i + 1]);
+    }
+
+    /// Audio Levels driven by an expression: -20 dB per second of comp time.
+    struct Falling;
+    impl ExprHost for Falling {
+        fn eval(&self, ctx: &EvalCtx, _: &Layer, _: &effectcraft_project::Property, _: &Value) -> Result<Value, String> {
+            Ok(Value::Vec2([ctx.time.seconds() * -20.0; 2]))
+        }
+    }
+
+    /// A 10 s comp with one audio layer.
+    fn one_audio_layer() -> (Project, ItemId) {
+        let mut p = Project::default();
+        let f = Footage { path: "x.wav".into(), kind: FootageKind::Audio, has_audio: true, duration: Tick::from_seconds_f64(10.0), ..Default::default() };
+        let fid = p.add_item("x.wav", effectcraft_color::Label::SeaFoam, None, ItemKind::Footage(f));
+        let mut comp = Comp::new(64, 64, FrameRate::new(25, 1), Tick::from_seconds_f64(10.0));
+        let layer = build::layer(&mut p, &comp, "a", LayerSource::Footage { item: fid }, (0, 0), None);
+        comp.layers = vec![layer];
+        let cid = p.add_item("C", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        (p, cid)
+    }
+
+    fn levels_prop(p: &mut Project, cid: ItemId) -> &mut effectcraft_project::Property {
+        p.comp_mut(cid).unwrap().layers[0].props.sub_mut("audio").unwrap().get_mut("levels").unwrap()
+    }
+
+    #[test]
+    fn animated_levels_are_evaluated_along_the_block() {
+        let (mut p, cid) = one_audio_layer();
+        let rate = 48_000;
+        let mix = |p: &Project, start: f64, n: usize| mix_comp(p, &Dc, Some(&Falling), cid, Tick::from_seconds_f64(start), n, rate);
+
+        // A fade-in from silence over one second is not dropped because the block starts silent.
+        levels_prop(&mut p, cid).keys = [(0.0, -96.0), (1.0, 0.0)].map(|(t, db)| Keyframe::new(Tick::from_seconds_f64(t), Value::Vec2([db, -96.0]))).to_vec();
+        let long = mix(&p, 0.0, 48_000);
+        for t in [0.25, 0.5, 0.9] {
+            let i = (t * rate as f64) as usize * 2;
+            let want = 0.25 * db_to_gain(-96.0 + 96.0 * t);
+            assert!((long[i] / want - 1.0).abs() < 0.01 && long[i + 1] == 0.0, "{t} s: {} for {want}", long[i]);
+        }
+        // Video-frame blocks give the same samples as one long block.
+        let blocks: Vec<f32> = (0..25).flat_map(|k| mix(&p, k as f64 * 0.04, 1920)).collect();
+        assert!(long == blocks, "blocks differ from one long mix");
+
+        let pr = levels_prop(&mut p, cid);
+        pr.keys.clear();
+        pr.expr = Some(effectcraft_project::Expression { text: "falling".into(), enabled: true });
+        let m = mix(&p, 0.0, 48_000);
+        assert!((m[24_000 * 2] / (0.25 * db_to_gain(-10.0)) - 1.0).abs() < 0.01, "{}", m[24_000 * 2]);
+    }
+
+    /// An expression engine that counts its runs; every run fails when `.1` is set.
+    struct Counting(std::sync::atomic::AtomicUsize, bool);
+    impl ExprHost for Counting {
+        fn eval(&self, _: &EvalCtx, _: &Layer, _: &effectcraft_project::Property, v: &Value) -> Result<Value, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.1 { Err("loop limit".into()) } else { Ok(v.clone()) }
+        }
+    }
+
+    /// A block covers the pre-roll of the effects around it (seconds), so an expression that is slow
+    /// or never ends must not run for every 5 ms of it.
+    #[test]
+    fn a_long_block_bounds_the_runs_of_a_levels_expression() {
+        let (mut p, cid) = one_audio_layer();
+        levels_prop(&mut p, cid).expr = Some(effectcraft_project::Expression { text: "x".into(), enabled: true });
+        for (fails, most) in [(false, 402), (true, 1)] {
+            let host = Counting(Default::default(), fails);
+            let m = mix_comp(&p, &Dc, Some(&host), cid, Tick::ZERO, 9 * 8000, 8000);
+            let runs = host.0.into_inner();
+            assert!((1..=most).contains(&runs), "{runs} runs (fails: {fails})");
+            assert!(m.as_chunks::<2>().0.iter().all(|f| *f == [0.25, -0.25]), "the keyed value stays when the expression fails: {fails}");
+        }
+    }
+
+    #[test]
+    fn animated_levels_beyond_the_float_range_are_not_nan() {
+        let (mut p, cid) = one_audio_layer();
+        levels_prop(&mut p, cid).keys = [(0.0, 0.0), (1.0, 2000.0)].map(|(t, db)| Keyframe::new(Tick::from_seconds_f64(t), Value::Vec2([db; 2]))).to_vec();
+        let m = mix_comp(&p, &Dc, None, cid, Tick::ZERO, 16_000, 8000);
+        assert!(m.iter().all(|v| !v.is_nan()));
     }
 
     /// A 440 Hz tone, so a change in the mix shows in the samples.

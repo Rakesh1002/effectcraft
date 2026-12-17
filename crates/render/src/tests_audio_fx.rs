@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use effectcraft_keyframe::Value;
+use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Solid};
 use effectcraft_time::{FrameRate, Tick};
@@ -199,6 +199,50 @@ fn blocks_match_one_long_mix() {
         }
         let worst = long.iter().zip(&blocks).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(worst < 2e-3, "{id}: {worst}");
+    }
+}
+
+/// Keyed Audio Levels follow their keys along half-second export blocks, both on the layer itself
+/// and nested in a precomp whose compressor makes the mixer fetch each block a pre-roll early.
+#[test]
+fn keyed_levels_follow_their_keys_directly_and_under_a_compressor() {
+    const KEYS: [(f64, f64); 6] = [(0.0, -48.0), (0.6, -20.0), (1.0, -20.0), (1.4, -9.0), (1.7, -9.0), (1.86, -20.0)];
+    fn keyed_db(t: f64) -> f64 {
+        let Some(i) = KEYS.iter().position(|k| k.0 > t) else { return KEYS[5].1 };
+        let (Some(a), b) = (i.checked_sub(1).map(|j| KEYS[j]), KEYS[i]) else { return KEYS[0].1 };
+        a.1 + (b.1 - a.1) * (t - a.0) / (b.0 - a.0)
+    }
+    let end = Tick::from_seconds_f64(2.0);
+    let (mut p, inner) = comp_with(None, &[], false);
+    let l = &mut p.comp_mut(inner).unwrap().layers[0];
+    l.out_point = end;
+    l.props.sub_mut("audio").unwrap().get_mut("levels").unwrap().keys =
+        KEYS.iter().map(|&(t, db)| Keyframe::new(Tick::from_seconds_f64(t), Value::Vec2([db, db]))).collect();
+
+    // The "Audio Mix" group: transparent below its threshold, with a pre-roll of about 1.1 s.
+    let mut outer = Comp::new(64, 64, FrameRate::new(25, 1), end);
+    let mut group = build::layer(&mut p, &outer, "Audio Mix", LayerSource::Comp { item: inner }, (64, 64), None);
+    let spec = effectcraft_effects::find("ec.audio.compressor").unwrap();
+    let mut next = p.next_id;
+    let mut g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [64.0, 64.0]);
+    p.next_id = next;
+    for (k, v) in [("threshold", -6.0), ("ratio", 8.0), ("knee", 3.0), ("attack", 1.0), ("release", 120.0)] {
+        g.prop_mut(k).unwrap().value = Value::Scalar(v);
+    }
+    g.prop_mut("autoRelease").unwrap().value = Value::Bool(false);
+    group.props.sub_mut("effects").unwrap().children.push(g.into());
+    outer.layers = vec![group];
+    let outer = p.add_item("Outer", effectcraft_color::Label::Sandstone, None, ItemKind::Comp(outer.into()));
+
+    for (name, cid) in [("direct", inner), ("nested", outer)] {
+        let m: Vec<f32> = (0..4).flat_map(|k| mix(&p, &Signal(|_| (0.25, 0.25)), cid, k as f64 * 0.5, SR as usize / 2)).collect();
+        for (i, f) in m.chunks(2).enumerate() {
+            let t = i as f64 / SR as f64;
+            let db = 20.0 * (f[0] as f64 / 0.25).log10();
+            let near = [-0.01, -0.005, 0.0, 0.005, 0.01].map(|d| keyed_db(t + d));
+            let (lo, hi) = (near.iter().copied().fold(f64::MAX, f64::min), near.iter().copied().fold(f64::MIN, f64::max));
+            assert!(db > lo - 0.1 && db < hi + 0.1 && f[0] == f[1], "{name} at {t} s: {db} dB, keys say {}", keyed_db(t));
+        }
     }
 }
 
